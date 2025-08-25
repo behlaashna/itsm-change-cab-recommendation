@@ -11,7 +11,7 @@
 
 # === app.py ===
 import streamlit as st
-from ingest_servicenow_data import ingest_servicenow_changes_and_incidents
+from ingest_historical_incident import ingest_csv_files
 from rag_engine import RagEngine
 from utils.loader import load_data
 from utils.risk_utils import risk_category
@@ -149,21 +149,34 @@ with tab4:
     rag_context = ""
     rag_query = ""
     try:
-        engine = RagEngine(collection_name="servicenow_knowledge_base")
-        rag_query = row['NEW_CHANGE_DESCRIPTION']+" "+row['NEW_CHANGE_CI_NAME']+" "+row['NEW_CHANGE_HIERARCHY']+" "+details['MATCHED_INCIDENT_DESCRIPTION'] +" "+details['MATCHED_CI_NAME']# This is the "prompt" for the RAG engine
-        merged_df = ingest_servicenow_changes_and_incidents(
-            engine,
-            "servicenow_changes.csv",
-            "servicenow_incidents.csv"
-        )
-        retrieved_docs = engine.retrieve_documents(rag_query, top_k=3)
+        # Check if there are any matched details before proceeding
+        if not details.empty:
+            engine = RagEngine(collection_name="historical_incident_records")
+            # Select the first row of the details DataFrame for the query
+            first_match = details.iloc[0]
+            rag_query = (
+                f"this is new query {row['NEW_CHANGE_DESCRIPTION']} "
+                f"{row['NEW_CHANGE_CI_NAME']} {row['NEW_CHANGE_HIERARCHY']} "
+            )
+            # The ingestion should be done offline by running the ingest_historical_incident.py script.
+            # The Streamlit app should only query the existing database.
+            # print("about to ingest the csv files")
+            # merged_df = ingest_csv_files(
+            #     engine,
+            #     ["changes_caused_incidents.csv"]
+            # )
+            retrieved_docs = engine.retrieve_documents(rag_query, top_k=3)
+            print(f"Retrieved {len(retrieved_docs)} documents from RAG Engine.")
 
-        # Format the retrieved documents for the prompt
-        retrieved_docs_content = []
-        for doc in retrieved_docs:
-            retrieved_docs_content.append(f"Retrieved Change ID: {doc['doc_id']} (Similarity: {doc['similarity']:.2f})\nContent: {doc['content']}")
-        
-        rag_context = "\n\n---\n\n**Context from RAG Engine (Similar Historical Changes):**\n" + "\n\n".join(retrieved_docs_content)
+            # Format the retrieved documents for the prompt
+            retrieved_docs_content = []
+            for doc in retrieved_docs:
+                print(f"Retrieved Doc ID: {doc['doc_id'].split('_')[0]}, Similarity: {doc['similarity']:.4f}")
+                retrieved_docs_content.append(f"Retrieved Change ID: {doc['doc_id'].split('_')[0]} (Similarity: {doc['similarity']:.2f})\nContent: {doc['content']}")
+            
+            rag_context = "\n\n---\n\n**Context from RAG Engine (Similar Historical Changes):**\n" + "\n\n".join(retrieved_docs_content)
+        else:
+            rag_context = "\n\n---\n\n**No matched incident details found to build RAG query.**"
 
     except Exception as e:
         rag_context = f"\n\n---\n\n**Could not retrieve RAG context:** {e}"
@@ -194,10 +207,9 @@ with tab4:
     SHAP Key Contributors for the planned Change:
     
     {formatted_shapley_text}  # This should already be point-wise text from top SHAP values.
-   
+
     ---
-    You can use the following similar historical changes retrieved from our knowledge base, provide a summary of potential risks and recommendations.
-    {rag_context}
+
     Based on this, give business relevant and somewhat technical recommendations for the change implemention. Use the incident description to suggest what can be done differently to avoid an incident.
     Use the important shapley values them to give a risk summary and highly influencing factors.
     Include things to validate, avoid, or investigate before implementation. Be specific. 
@@ -208,8 +220,10 @@ with tab4:
     rag_only_prompt = f"""
     You are an ITSM change advisory assistant. A new change request has been submitted with the following details:
 
+    Planned Start: {row['PLANNED_START_DATE'].date()}
+    Planned End: {row['PLANNED_END_DATE'].date()}
     CI Name: {row['NEW_CHANGE_CI_NAME']}
-    Description: {row['NEW_CHANGE_DESCRIPTION']}
+    Change Hierarchy: {row['NEW_CHANGE_HIERARCHY']}
 
     Based *only* on the following similar historical changes retrieved from our knowledge base, provide a summary of potential risks and recommendations.
 
@@ -246,7 +260,7 @@ with tab4:
             st.session_state.rerun_ai = False
 
     with col2:
-        if st.button("Explain with only RAG"):
+        if st.button("Explain with  RAG"):
             st.session_state.run_rag_only_ai = True
             st.session_state.run_ai = False # Ensure other run is false
             st.session_state.rerun_ai = False
@@ -279,6 +293,7 @@ with tab4:
             )
         st.markdown("### 🧠 RAG-Only Explanation")
         st.write(response["message"]["content"])
+        
 
 
     # Handle AI re-recommendation with feedback
