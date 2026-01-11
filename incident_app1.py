@@ -11,9 +11,15 @@
 
 # === app.py ===
 import streamlit as st
+from ingest_historical_incident import ingest_csv_files
+from rag_engine import RagEngine
 from utils.loader import load_data
 from utils.risk_utils import risk_category
 import pandas as pd
+import ollama
+import numpy as np
+import sys
+
 
 # PAGE SETUP
 st.set_page_config(layout="wide", page_title="ITSM Change Risk Dashboard")
@@ -137,14 +143,47 @@ with tab3:
 
 with tab4:
     # === AI AGENT SECTION (embedded directly in app.py) ===
-    import ollama
-    import numpy as np
-    import streamlit as st
     
-    
+    # --- RAG Engine Integration ---
+    # Initialize the RAG engine and retrieve documents
+    rag_context = ""
+    rag_query = ""
+    try:
+        # Check if there are any matched details before proceeding
+        if not details.empty:
+            engine = RagEngine(collection_name="historical_incident_records")
+            # Select the first row of the details DataFrame for the query
+            first_match = details.iloc[0]
+            rag_query = (
+                f"this is new query {row['NEW_CHANGE_DESCRIPTION']} "
+                f"{row['NEW_CHANGE_CI_NAME']} {row['NEW_CHANGE_HIERARCHY']} "
+            )
+            # The ingestion should be done offline by running the ingest_historical_incident.py script.
+            # The Streamlit app should only query the existing database.
+            # print("about to ingest the csv files")
+            # merged_df = ingest_csv_files(
+            #     engine,
+            #     ["changes_caused_incidents.csv"]
+            # )
+            retrieved_docs = engine.retrieve_documents(rag_query, top_k=3)
+            print(f"Retrieved {len(retrieved_docs)} documents from RAG Engine.")
+
+            # Format the retrieved documents for the prompt
+            retrieved_docs_content = []
+            for doc in retrieved_docs:
+                print(f"Retrieved Doc ID: {doc['doc_id'].split('_')[0]}, Similarity: {doc['similarity']:.4f}")
+                retrieved_docs_content.append(f"Retrieved Change ID: {doc['doc_id'].split('_')[0]} (Similarity: {doc['similarity']:.2f})\nContent: {doc['content']}")
+            
+            rag_context = "\n\n---\n\n**Context from RAG Engine (Similar Historical Changes):**\n" + "\n\n".join(retrieved_docs_content)
+        else:
+            rag_context = "\n\n---\n\n**No matched incident details found to build RAG query.**"
+
+    except Exception as e:
+        rag_context = f"\n\n---\n\n**Could not retrieve RAG context:** {e}"
+    # --- End RAG Engine Integration ---
 
     # Generate point-wise technical recommendation using Mistral (or other Ollama model)
-    prompt = f"""
+    mistral_prompt = f"""
     You are an ITSM change advisory assistant. A new change request has been submitted with the following details:
 
     Planned Start: {row['PLANNED_START_DATE'].date()}
@@ -177,24 +216,63 @@ with tab4:
     Also reference the matched incident number and change number in your advice.
     """
 
+    # --- New RAG-Only Prompt ---
+    rag_only_prompt = f"""
+    You are an ITSM change advisory assistant. A new change request has been submitted with the following details:
+
+    Planned Start: {row['PLANNED_START_DATE'].date()}
+    Planned End: {row['PLANNED_END_DATE'].date()}
+    CI Name: {row['NEW_CHANGE_CI_NAME']}
+    Change Hierarchy: {row['NEW_CHANGE_HIERARCHY']}
+
+    Based *only* on the following similar historical changes retrieved from our knowledge base, provide a summary of potential risks and recommendations.
+
+    {rag_context}
+    ---
+
+    Your task is to analyze the provided historical context and suggest what can be to avoid past issues. Reference the retrieved change IDs in your advice.
+    """
+
+    # Display the two separate prompts in the UI
+    with st.expander("Query Sent to RAG Engine"):
+        st.text(rag_query)
+
+    with st.expander("Final Prompt for Mistral (without RAG context)"):
+        st.text(mistral_prompt)
+
+
         # Track AI run states
     if "run_ai" not in st.session_state:
         st.session_state.run_ai = False
     if "rerun_ai" not in st.session_state:
         st.session_state.rerun_ai = False
+    if "run_rag_only_ai" not in st.session_state:
+        st.session_state.run_rag_only_ai = False
+
+    # Create columns for the buttons
+    col1, col2 = st.columns(2)
 
     # Run AI recommendation only when the button is clicked
-    if st.button("Explain via mistral"):
-        st.session_state.run_ai = True
-        st.session_state.rerun_ai = False  # reset feedback rerun
+    with col1:
+        if st.button("Explain via Mistral (Full Context,Without RAG)"):
+            st.session_state.run_ai = True
+            st.session_state.run_rag_only_ai = False  # Ensure other run is false
+            st.session_state.rerun_ai = False
+
+    with col2:
+        if st.button("Explain with  RAG"):
+            st.session_state.run_rag_only_ai = True
+            st.session_state.run_ai = False # Ensure other run is false
+            st.session_state.rerun_ai = False
+
 
     if st.session_state.run_ai:
-        with st.spinner("Contacting mistral agent..."):
+        with st.spinner("Contacting mistral agent with full context(Without RAG)..."):
             response = ollama.chat(
                 model="mistral",
-                messages=[{"role": "user", "content": prompt}]
+                messages=[{"role": "user", "content": mistral_prompt}]
             )
-        st.markdown("### 🧠 Explanation")
+        st.markdown("### 🧠 Full Context Explanation")
         st.write(response["message"]["content"])
 
         st.markdown("### ✍️ Feedback on AI Recommendation")
@@ -206,10 +284,22 @@ with tab4:
         if st.button("Submit Feedback and Re-run"):
             st.session_state.rerun_ai = True
 
+    # --- New logic for RAG-only explanation ---
+    if st.session_state.run_rag_only_ai:
+        with st.spinner("Contacting mistral agent with RAG context..."):
+            response = ollama.chat(
+                model="mistral",
+                messages=[{"role": "user", "content": rag_only_prompt}]
+            )
+        st.markdown("### 🧠 RAG-Only Explanation")
+        st.write(response["message"]["content"])
+        
+
+
     # Handle AI re-recommendation with feedback
     if st.session_state.rerun_ai:
         feedback_prompt = (
-            prompt + f"\n\nUser Feedback on Previous Recommendation:\n{user_feedback}\n\n"
+            mistral_prompt + f"\n\nUser Feedback on Previous Recommendation:\n{user_feedback}\n\n"
             "Please revise your recommendation accordingly, considering the user's comments and the previous explanation."
         )
         with st.spinner("Revising explanation with feedback..."):
@@ -221,4 +311,4 @@ with tab4:
         st.write(revised_response["message"]["content"])
 
         with open("feedback_log.txt", "a") as f:
-            f.write(f"Change ID: {current_change['CHANGE_ID']}\nFeedback: {user_feedback}\n\n")
+            f.write(f"Change ID: {row['NEW_CHANGE_ID']}\nFeedback: {user_feedback}\n\n")
